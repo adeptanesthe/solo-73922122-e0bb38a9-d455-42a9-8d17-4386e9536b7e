@@ -2,19 +2,28 @@
 
 设计要点
 ========
-1. 每个 token 维护一棵基于价格档（tick）坐标压缩的 Fenwick 树，
-   以差分数组方式存全局 fee growth：手续费入账只做一次区间更新 O(log T)，
-   不扫描任何仓位；另有一棵整数 Fenwick 树维护各档活跃流动性。
-2. 仓位只保存开仓/上次结算时的 fee growth 快照与未领汇总，
-   结算时按 ``L * (当前区间 fee growth - 快照)`` 精确补记，全程 Fraction。
-3. 仓位区间为左闭右开 ``[tick_lower, tick_upper)``。
-4. 减仓到零不删除仓位，未领额保留；转让只换持有人，未领额随仓位交接。
-5. 领取只付整数部分（向下取整），最小单位以下的零头留在仓位上。
+1. 活跃流动性维护在一棵基于**开仓边界**坐标压缩的差分 Fenwick 树上：
+   增减仓只做一次区间更新 O(log T)，手续费入账时单点查询在档流动性，
+   不扫描任何仓位。
+2. 手续费索引与流动性索引解耦：每个 token 维护一棵基于**手续费事件实际
+   出现过的整数 tick** 坐标压缩的 Fenwick 树（点更新 / 前缀和语义）。
+   手续费入账只在对应 tick 上做一次点更新 O(log F)，其中 F 是不同 fee
+   tick 的数量；索引空间只随 fee 事件中不同整数 tick 的数量增长，与开仓
+   边界数量（窄仓密度）无关。
+3. 单仓结算通过两次前缀和求仓位区间 ``[tick_lower, tick_upper)`` 内的
+   手续费分数之和，访问索引项数为 O(log F)，相对于手续费档位数为次线性，
+   且不再扫描仓位区间内从未入账的档位。仓位只保存开仓/上次结算时的
+   fee growth 快照与未领汇总，结算时按
+   ``L * (当前区间 fee growth - 快照)`` 精确补记，全程 Fraction。
+4. 仓位区间为左闭右开 ``[tick_lower, tick_upper)``。
+5. 减仓到零不删除仓位，未领额保留；复仓不补记清零期间的手续费；
+   转让只换持有人，未领额随仓位交接。
+6. 领取只付整数部分（向下取整），最小单位以下的零头留在仓位上。
 """
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
@@ -35,57 +44,99 @@ class ReplayError(Exception):
 # --------------------------------------------------------------------------- #
 # 基础结构
 # --------------------------------------------------------------------------- #
-class Fenwick:
-    """压缩坐标上的 Fenwick 树（差分数组语义）。
+class LiquidityFenwick:
+    """开仓边界压缩坐标上的差分 Fenwick 树（仅流动性树使用）。
 
     * ``range_add(l, r, v)``：对离散点区间 ``[l, r)`` 累加 v，l/r 必须是压缩边界；
-    * ``point_query(x)``：任意整数点 x 上的当前值（差分前缀和，含边界本身）；
-    * ``range_sum(l, r)``：仓位区间 ``[l, r)`` 的累积值，l/r 必须是压缩边界。
-
-    树节点可以是 int（流动性树）或 Fraction（fee growth 树）。
+    * ``point_query(x)``：任意整数点 x 上的当前值（差分前缀和，含边界本身）。
     """
 
     def __init__(self, coords: list[int]):
         self.coords = coords
         self.n = len(coords)
         self._index = {c: i for i, c in enumerate(coords)}
-        self.tree: list[Any] = [0] * (self.n + 1)
+        self.tree: list[int] = [0] * (self.n + 1)
 
-    def _add(self, boundary_index: int, value: Any) -> None:
+    def _add(self, boundary_index: int, value: int) -> None:
         i = boundary_index + 1  # BIT 下标从 1 开始
         while i <= self.n:
             self.tree[i] += value
             i += i & -i
 
-    def range_add(self, left: int, right: int, value: Any) -> None:
+    def range_add(self, left: int, right: int, value: int) -> None:
         self._add(self._index[left], value)
         self._add(self._index[right], -value)
 
-    def _prefix_by_index(self, k: int) -> Any:
-        """前 k 个边界（下标 0..k-1）的差分前缀和。"""
+    def point_query(self, tick: int) -> int:
+        # 差分前缀和：边界点的差分从该点起生效，故取坐标 <= tick 的全部边界
         acc = 0
-        i = k
+        i = bisect_right(self.coords, tick)
         while i > 0:
             acc += self.tree[i]
             i -= i & -i
         return acc
 
-    def point_query(self, tick: int) -> Any:
-        # 差分前缀和：边界点的差分从该点起生效，故取坐标 <= tick 的全部边界
-        return self._prefix_by_index(bisect_right(self.coords, tick))
+
+class FeeFenwick:
+    """手续费 tick 压缩坐标上的 Fenwick 树（点更新 / 前缀和语义）。
+
+    坐标只包含 fee 事件实际出现过的整数 tick，因此树尺寸 F 只随不同
+    手续费 tick 的数量增长。
+
+    * ``point_add(tick, value)``：在单个手续费 tick 上累加每单位流动性
+      fee growth；
+    * ``prefix_sum(tick)``：所有坐标 ``<= tick`` 的累加值；
+    * ``range_sum(left, right)``：落在仓位区间 ``[left, right)`` 内的
+      手续费 tick 累加值，两次前缀和即可完成，访问 O(log F) 个索引项。
+
+    ``nodes_visited`` 仅用于引擎外的复杂度观测（基准对比），不参与任何
+    业务语义，也不会出现在 API 响应中。
+    """
+
+    def __init__(self, coords: list[int]):
+        self.coords = coords
+        self.n = len(coords)
+        self.tree: list[Any] = [0] * (self.n + 1)
+        self.nodes_visited = 0
+
+    def reset_counters(self) -> None:
+        self.nodes_visited = 0
+
+    def _add_by_index(self, k: int, value: Any) -> None:
+        """对第 k 个压缩坐标（0 起）做点更新。"""
+        i = k + 1  # BIT 下标从 1 开始
+        while i <= self.n:
+            self.tree[i] += value
+            self.nodes_visited += 1
+            i += i & -i
+
+    def point_add(self, tick: int, value: Any) -> None:
+        k = bisect_left(self.coords, tick)
+        # 坐标来自预扫描，tick 必然在 coords 中
+        self._add_by_index(k, value)
+
+    def _prefix_by_count(self, k: int) -> Any:
+        """前 k 个压缩坐标（下标 0..k-1）的前缀和。"""
+        acc = 0
+        i = k
+        while i > 0:
+            acc += self.tree[i]
+            self.nodes_visited += 1
+            i -= i & -i
+        return acc
+
+    def prefix_sum(self, tick: int) -> Any:
+        return self._prefix_by_count(bisect_right(self.coords, tick))
 
     def range_sum(self, left: int, right: int) -> Any:
-        """离散区间 [left, right) 的累积值，两端必须都是压缩边界。
+        """落在离散区间 [left, right) 内的手续费 tick 累加值。
 
-        手续费按压缩段入账，同一段内每单位流动性的 fee growth 为常数，
-        逐段取段内常数值累加即可。
+        左闭右开：包含坐标 == left 的 tick，排除坐标 == right 的 tick，
+        与仓位区间语义一致。两端无需是压缩坐标。
         """
-        total = 0
-        i = self._index[left]
-        while self.coords[i] < right:
-            total += self.point_query(self.coords[i])
-            i += 1
-        return total
+        return self._prefix_by_count(
+            bisect_left(self.coords, right)
+        ) - self._prefix_by_count(bisect_left(self.coords, left))
 
 
 @dataclass
@@ -137,19 +188,29 @@ def fraction_view(value: Fraction) -> dict[str, Any]:
 class PoolReplayEngine:
     def __init__(self, events: list[dict[str, Any]]):
         self.raw_events = events
-        # 预扫描所有开仓边界做坐标压缩，保证 BIT 在回放前尺寸已知
-        coords: set[int] = set()
+        # 预扫描：开仓边界用于流动性树；fee 事件的整数 tick 用于手续费索引。
+        # 两棵树坐标解耦，手续费索引空间只随不同 fee tick 数量增长。
+        liq_coords: set[int] = set()
+        fee_coords: set[int] = set()
         for ev in events if isinstance(events, list) else []:
-            if isinstance(ev, dict) and ev.get("type") == "open":
+            if not isinstance(ev, dict):
+                continue
+            etype = ev.get("type")
+            if etype == "open":
                 tl, tu = ev.get("tick_lower"), ev.get("tick_upper")
                 if isinstance(tl, int) and not isinstance(tl, bool):
-                    coords.add(tl)
+                    liq_coords.add(tl)
                 if isinstance(tu, int) and not isinstance(tu, bool):
-                    coords.add(tu)
-        self.coords = sorted(coords)
+                    liq_coords.add(tu)
+            elif etype == "fee":
+                tick = ev.get("tick")
+                if isinstance(tick, int) and not isinstance(tick, bool):
+                    fee_coords.add(tick)
+        self.coords = sorted(liq_coords)
+        self.fee_ticks = sorted(fee_coords)
 
-        self.bit_fee = [Fenwick(self.coords) for _ in TOKENS]
-        self.bit_liq = Fenwick(self.coords)
+        self.bit_fee = [FeeFenwick(self.fee_ticks) for _ in TOKENS]
+        self.bit_liq = LiquidityFenwick(self.coords)
         self.positions: dict[str, Position] = {}
 
         self.charged_total = [0, 0]  # 已入账手续费总额（整数最小单位）
@@ -157,8 +218,21 @@ class PoolReplayEngine:
 
     # ----------------------------- 内部工具 ----------------------------- #
     def _growth_inside(self, tl: int, tu: int, token: int) -> Fraction:
-        """仓位区间 [tl, tu) 内累积的每单位流动性手续费。"""
+        """仓位区间 [tl, tu) 内累积的每单位流动性手续费。
+
+        只对落在仓位区间内的手续费 tick 求和，两次前缀和完成，
+        不扫描仓位区间内的开仓边界或空档位。
+        """
         return self.bit_fee[token].range_sum(tl, tu)
+
+    def reset_fee_counters(self) -> None:
+        """清零手续费索引访问计数（仅用于基准观测，不影响业务状态）。"""
+        for bit in self.bit_fee:
+            bit.reset_counters()
+
+    def fee_index_nodes_visited(self) -> int:
+        """本次回放以来手续费 Fenwick 树被访问的索引项总数。"""
+        return sum(bit.nodes_visited for bit in self.bit_fee)
 
     def _get_position(self, position_id: Any) -> Position:
         pid = _require_str(position_id, "position_id")
@@ -293,16 +367,10 @@ class PoolReplayEngine:
                 "NO_LIQUIDITY", f"价格档 {tick} 没有活跃仓位，手续费无法分摊"
             )
 
-        # tick 落在段 [coords[i], coords[i+1])，对该段累加 fee growth
-        i = bisect_right(self.coords, tick) - 1
-        if i < 0 or i + 1 >= len(self.coords):
-            # 理论上不会发生：有流动性就说明 tick 落在某个仓位区间内
-            raise ReplayError(
-                "NO_LIQUIDITY", f"价格档 {tick} 不在任何已知仓位区间内"
-            )
-        seg_left, seg_right = self.coords[i], self.coords[i + 1]
+        # 手续费索引只在实际入账的整数 tick 上做点更新，
+        # 没有任何手续费的档位不占用索引项，结算时也不会被扫描。
         delta_growth = Fraction(amount, active_liquidity)
-        self.bit_fee[token].range_add(seg_left, seg_right, delta_growth)
+        self.bit_fee[token].point_add(tick, delta_growth)
         self.charged_total[token] += amount
         return {
             "tick": tick,

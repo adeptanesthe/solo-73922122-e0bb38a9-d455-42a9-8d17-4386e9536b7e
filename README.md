@@ -11,9 +11,13 @@
    的仓位流动性占比分配。全程使用 `Fraction` 精确分数，无浮点误差。
 3. **左闭右开区间**：仓位覆盖 `[tick_lower, tick_upper)`，tick 等于 `tick_upper`
    时该仓不参与分摊。
-4. **入账不扫仓位**：手续费只对全局 fee growth 做一次 Fenwick 树区间更新（O(log T)），
-   各仓在被触碰或出报表时才按 `L × (区间 fee growth 增量)` 惰性结算到汇总，
-   不存在逐仓扫描。
+4. **入账不扫仓位**：手续费只在手续费索引上做一次单点 Fenwick 更新
+   （O(log F)，F 为不同手续费 tick 数），各仓在被触碰或出报表时才按
+   `L × (区间 fee growth 增量)` 惰性结算到汇总，不存在逐仓扫描。
+5. **单仓结算次线性**：手续费索引与开仓边界解耦，只按 fee 事件实际出现过的
+   整数 tick 做坐标压缩；单仓结算用两次前缀和求仓位区间内的手续费分数之和，
+   访问 O(log F) 个索引项，不扫描仓位区间内从未入账的档位，也不受窄仓边界
+   密度影响。
 5. **减仓到零保留未领额**：`modify` 到 0 或 `close` 只撤流动性，仓位记录与未领手续费
    原样保留；之后重新加流动性不追溯撤仓期间的旧账。
 6. **转让随仓交接**：`transfer` 只更换持有人，未领额整体交给新持有人，原持有人再领取
@@ -65,12 +69,23 @@ curl http://localhost:8000/health
 # {"status":"ok"}
 ```
 
-回放示例流水（文件见 `examples/sample_events.json`）：
+回放示例流水（文件见 `examples/`）：
 
 ```bash
+# 基础示例：开仓 / 分摊 / 转让 / 拒绝领取 / 清零
 curl -s -X POST http://localhost:8000/api/v1/replay \
   -H 'Content-Type: application/json' \
   --data @examples/sample_events.json
+
+# 稀疏入账的宽仓：1 个宽仓 + 400 个窄仓，手续费只落在 16 个 tick
+curl -s -X POST http://localhost:8000/api/v1/replay \
+  -H 'Content-Type: application/json' \
+  --data @examples/sparse_wide_positions.json
+
+# 密集入账的交叠仓：101 个互相交叠的仓位，手续费落在 300 个 tick
+curl -s -X POST http://localhost:8000/api/v1/replay \
+  -H 'Content-Type: application/json' \
+  --data @examples/dense_overlap_positions.json
 ```
 
 内联最小示例——两个同档仓位按 1:2 分摊 10 个最小单位，各自只能领取整数部分：
@@ -119,6 +134,52 @@ for item in resp.json()["results"]:
 - `final_positions[]`：各仓位期末持有人、流动性与两个 token 的精确未领额。
 - `summary`：入账总额、实领总额、未领总额（分数）及仓位计数。
 
+## 手续费索引与单仓结算复杂度
+
+引擎维护两棵互相解耦的 Fenwick 树：
+
+| 索引 | 压缩坐标 | 语义 | 用途 |
+|---|---|---|---|
+| 流动性树 | 全部开仓边界 | 差分数组，区间加 / 点查询 | 入账时取在档流动性 |
+| 手续费树（每个 token 一棵） | **fee 事件实际出现过的整数 tick** | 点更新 / 前缀和 | 结算时求仓位区间内手续费分数之和 |
+
+* **空间**：手续费索引尺寸 F 只随 fee 事件中不同整数 tick 的数量增长，
+  与开仓边界数量（窄仓密度）无关；从未入账的档位不占任何索引项。
+* **入账**：一次 `fee` 事件 = 流动性单点查询 + 手续费索引单点更新，O(log F)，
+  不扫描仓位。
+* **单仓结算**：区间 `[tl, tu)` 的 fee growth =
+  `prefix(tu) − prefix(tl)`，两次前缀和、O(log F) 个索引项，
+  相对手续费档位数为次线性；求和只包含落在仓位区间内的手续费 tick，
+  左闭右开与仓位区间语义一致。
+* 分摊仍按入账当时的在档流动性以 `Fraction(amount, active_liquidity)`
+  精确记账；增减仓前按旧流动性结算，复仓不补记清零期间手续费，
+  转让后未领额由新持有人承接，语义与旧实现完全一致。
+
+### 优化前后对比（基准脚本实测）
+
+```bash
+python3 -I bench/run_benchmark.py          # 控制台表格
+python3 -I bench/run_benchmark.py --json   # 机器可读
+```
+
+脚本在每组场景下同时跑新旧两条引擎，断言逐笔 accepted/rejected、claim
+实付、期末分数余额与汇总完全一致后，再比较单仓结算访问的索引项数。
+代表性结果（单仓一次结算实际触达的 BIT 索引项）：
+
+| 场景 | 旧：扫描压缩段 | 旧：BIT 索引项 | 新：BIT 索引项 |
+|---|---:|---:|---:|
+| 稀疏宽仓，100 窄仓 / 16 fee tick（宽仓 claim） | 400 | 1470 | 2 |
+| 稀疏宽仓，1600 窄仓 / 16 fee tick（宽仓 claim） | 6400 | 36230 | 2 |
+| 密集交叠仓，100 fee tick（测量仓 claim） | 200 | 832 | 12 |
+| 密集交叠仓，300 fee tick（测量仓 claim） | 2 | 8 | 14 |
+| 密集交叠仓，700 fee tick（测量仓 claim） | 2 | 8 | 14 |
+
+* 稀疏宽仓：fee tick 数不变时，新引擎访问量恒定，旧引擎随窄仓边界线性恶化；
+* 密集交叠仓：fee 档位数扩大 7 倍，新引擎访问量仅 12 → 14（O(log F)），
+  确定性对数上界由 `tests/test_fee_index_equivalence.py` 中的
+  `test_fee_fenwick_range_sum_is_logarithmic` 守护。
+* 旧引擎冻结在 `bench/engine_legacy.py`，仅用于基准与差分对照，不参与服务运行。
+
 ## 测试
 
 ```bash
@@ -127,13 +188,15 @@ python3 -m pytest
 ```
 
 覆盖：比例精确分摊、左闭右开边界、零头留存与凑整再领、减仓/清仓保留未领额、
-转让交接与原持有人拒绝、无流动性拒绝、参数校验、手续费守恒不变量、API 层等。
+转让交接与原持有人拒绝、无流动性拒绝、参数校验、手续费守恒不变量、API 层、
+新旧引擎随机流水差分等价、手续费索引空间边界与 O(log F) 复杂度守护等。
 
 ## 目录结构
 
 ```
 app/            FastAPI 应用与回放引擎（engine.py 为核心，纯标准库数据结构）
-tests/          pytest 自测
-examples/       可直接 curl 的示例流水
+tests/          pytest 自测（含新旧引擎差分等价与复杂度守护）
+bench/          基准脚本、场景生成器与冻结的旧引擎副本（不参与服务运行）
+examples/       可直接 curl 的示例流水（含稀疏宽仓 / 密集交叠仓两组）
 Dockerfile / docker-compose.yml
 ```
